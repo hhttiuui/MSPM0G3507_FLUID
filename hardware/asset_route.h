@@ -10,7 +10,7 @@
  *
  *   把按键直接绑到场景号，加一种动图就要改按键逻辑；所以中间加一层：
  *
- *       USER1 → 切大类      USER3 → 切小类
+ *       USER1 → 切大类      USER2 / USER3 → 上一小项 / 下一小项
  *                     ↓
  *              (cat, item) → Route_Apply() → scene + 资源槽
  *
@@ -50,7 +50,7 @@ void Route_Tick(void);
 /* USER1 短按：切到下一个非空大类，并恢复该大类上次的小类。 */
 void Route_KeyCat(void);
 
-/* USER3 短按：在当前大类内切小类；只有 1 项时无动作。 */
+/* USER3 短按：在当前大类内切下一项；只有 1 项时无动作。 */
 void Route_KeyItem(void);
 
 /* 当前状态（调试/遥测用） */

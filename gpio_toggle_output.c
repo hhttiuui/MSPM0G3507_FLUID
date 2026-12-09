@@ -34,7 +34,7 @@
  *         开机自锁靠 SysConfig 的 initialValue = SET 在 GPIO 初始化时完成；
  *         关机靠 USER1 长按 2 秒 → 拉低 PA22。见 hardware/power.h / power.c
  * 按键（`GPIO_USERKEY`，按下 = 低）：USER1 = PA25（内部上拉，一键开关机用）、
- *         USER2 = PA24 / USER3 = PA23（板上外部上拉）。扫描与去抖见
+ *         USER2 = PA24（内部上拉）、USER3 = PA23（外部上拉）。扫描与去抖见
  *         hardware/key.c，由 TIMA0 的 5ms 中断驱动。
  *
  * 封装：**LQFP-48 (PT)**，订货型号 MSPM0G3507SPTR。
@@ -141,7 +141,7 @@ int main(void)
     ImuSelfTest_Run();          /* LSM6DS3TR-C 读取自检（无屏，观测量都在 dbg 里），不返回 */
 #else
     /* 场景框架（hardware/app.c）：内部管着流体 / 静态图等场景的切换。
-     * 按键 USER2 = 下一个场景，USER3 = 上一个，串口 `next` / `prev` / `mode <n>`。 */
+     * USER1 切大类，USER2 / USER3 在类内切上一项 / 下一项。 */
     App_Run();
 #endif
 

@@ -842,7 +842,7 @@ void Route_KeyCat(void)
     route_mark_dirty();
 }
 
-void Route_KeyItem(void)
+static void route_step_item(uint8_t previous)
 {
     uint8_t n = route_item_count(s_cat);
 
@@ -850,9 +850,15 @@ void Route_KeyItem(void)
         return;                             /* 只有一项：按键无效，不是故障 */
     }
 
-    s_item[s_cat] = (uint8_t) ((s_item[s_cat] + 1u) % n);
+    uint8_t step = previous ? (uint8_t) (n - 1u) : 1u;
+    s_item[s_cat] = (uint8_t) ((s_item[s_cat] + step) % n);
     route_apply();
     route_mark_dirty();
+}
+
+void Route_KeyItem(void)
+{
+    route_step_item(0u);
 }
 
 void Route_Tick(void)
@@ -1285,8 +1291,7 @@ static void app_splash_draw(uint8_t rows, uint8_t frameLv, uint8_t fillLv)
 /* 等 ms，期间按键可跳过。返回 1 = 用户要求跳过。
  *
  * ⚠ 用 Key_TookPress()（按下**边沿**）而不是 Key_IsDown()（电平）：
- *   本板 USER2(PA24) 没装按键、引脚悬空恒读低，用电平判会一进来就退出
- *   （led_show.c:200 踩过同一个坑）。边沿判据天生免疫卡住的键。
+ *   这样上电时已经按住的键不会直接跳过开机画面。
  *   三个键都读一遍，把边沿标志清干净，免得留给后面的场景。 */
 static uint8_t app_splash_wait(uint32_t ms)
 {
@@ -1473,24 +1478,16 @@ void App_Tick(void)
 
     App_ReadInput(&in);
 
-    /* 全局事件先消费：消费掉就从 in.key 清位，场景只拿到剩下的。
-     *
-     * ⚠ 本板 **USER2 (PA24) 没有装按键，引脚悬空** —— 悬空输入经过去抖器可能
-     *   随机被承认成"按下"，拿它做切场景会莫名其妙跳场景，所以**不用它**。
-     *   syscfg 里给 PA24 开了内部上拉，至少让读数稳定；以后焊上按键就能用。
-     *
-     * 按键分配（两级路由，见 asset_route.h / 多资源与两级按键方案.md §4）：
-     *   USER1 (PA25) 短按 = **切大类**；长按 2s = 关机（走 TIMA0 中断）
-     *   USER3 (PA23) 短按 = **切小类**（当前大类内循环）
-     *
-     * 两边都是**松发**触发（in.key 装的是松开边沿，见 App_ReadInput）。
-     * 长按关机由 PowerKey 用 Key_IsDown()（按住电平）判断，所以：
-     *   · 短按 → 松手那一刻切一次；
-     *   · 长按 2s → 关机过程中**不会**先切大类（以前压发会先切一次）。
-     */
+    /* 全局按键：USER1 切大类，USER2 / USER3 切上一项 / 下一项。
+     * 导航在松开时触发，长按关机由 TIMA0 中断里的 PowerKey 处理。 */
     if ((in.key & APP_KEY_USER1) != 0u) {
         in.key = (uint8_t) (in.key & (uint8_t) ~APP_KEY_USER1);
         Route_KeyCat();
+    }
+
+    if ((in.key & APP_KEY_USER2) != 0u) {
+        in.key = (uint8_t) (in.key & (uint8_t) ~APP_KEY_USER2);
+        route_step_item(1u);
     }
 
     /* USER3 交给 app_user3_task()：它要区分"短按切小项"和"长按调亮度"，

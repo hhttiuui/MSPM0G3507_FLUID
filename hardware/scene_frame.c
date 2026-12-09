@@ -39,6 +39,7 @@
 #include "scenes.h"
 #include "led_matrix.h"
 #include "flash_store.h"
+#include "debug.h"
 
 #define IMG_SLOTS          2u
 #define IMG_FRAME_8BIT     240u
@@ -46,15 +47,27 @@
 #define IMG_HDR_SIZE       16u
 #define IMG_DATA_OFF       FLASH_STORE_SECTOR      /* 头独占 1 个扇区 */
 #define IMG_NO_SLOT        0xFFu
+#define IMG_ORIENT_HOLD_MS 500u
+#define IMG_ORIENT_RATIO   _IQ(1.4f)
+#define IMG_MIN_GRAVITY    _IQ(2.5f)
 
 static const uint32_t s_slotBase[IMG_SLOTS] = { FLASH_REG_ANIM0, FLASH_REG_ANIM1 };
 static const uint32_t s_slotSize[IMG_SLOTS] = { 0x4000u, 0x2000u };   /* 16 KB / 8 KB */
+
+typedef struct {
+    uint8_t left, top, cols, rows;
+    uint8_t symmetric;
+} img_layout_t;
 
 /* ==================== ① RAM 直显 ==================== */
 
 static uint8_t s_px[LED_APP_COLS * LED_APP_ROWS];
 static uint8_t s_has;       /* 收到过至少一帧 */
 static uint8_t s_dirty;     /* 1 = 需要重画 */
+static img_layout_t s_pxLayout;
+static uint8_t s_rotation;
+static uint8_t s_rotationCandidate;
+static uint32_t s_rotationSince;
 
 /* ==================== 上传会话 ==================== */
 
@@ -74,6 +87,7 @@ static uint16_t s_upCrc;
 static uint8_t  s_playSlot = IMG_NO_SLOT;
 static uint8_t  s_playBpp;
 static uint8_t  s_playGain;
+static img_layout_t s_playLayout;
 static uint16_t s_playFrames;
 static uint16_t s_playFpsX10;
 static uint16_t s_playIdx;
@@ -162,42 +176,148 @@ static uint8_t img_data_ok(uint8_t slot, uint16_t frames, uint8_t bpp)
     return (FlashStore_Crc16(0xFFFFu, p, n) == want) ? 1u : 0u;
 }
 
-/* 画第 idx 帧到点阵 */
-static void img_draw(uint16_t idx)
+static uint8_t img_level(const uint8_t *pixels, uint8_t bpp, uint16_t index)
 {
-    const uint8_t *p = (const uint8_t *) (s_slotBase[s_playSlot] + IMG_DATA_OFF
-                                          + ((uint32_t) idx * img_frame_bytes(s_playBpp)));
+    if (bpp == 0u) {
+        return pixels[index];
+    }
+    uint8_t byte = pixels[index >> 1];
+    uint8_t nibble = ((index & 1u) == 0u) ? (uint8_t) (byte >> 4) : (uint8_t) (byte & 0x0Fu);
+    return (uint8_t) (nibble * 17u);
+}
+
+/* 整段动画共享亮点边界，居中位置不随单帧变化。 */
+static img_layout_t img_inspect(const uint8_t *pixels, uint8_t bpp, uint16_t frames)
+{
+    img_layout_t layout = {0};
+    uint8_t left = LED_APP_COLS, top = LED_APP_ROWS, right = 0u, bottom = 0u;
+    const uint8_t *frame = pixels;
+    uint32_t frameBytes = img_frame_bytes(bpp);
     uint16_t i;
 
-    LedMatrix_Clear();
-
-    for (i = 0u; i < (uint16_t) (LED_APP_COLS * LED_APP_ROWS); i++) {
-        uint8_t lv;
-
-        if (s_playBpp == 0u) {
-            lv = p[i];
-        } else {
-            uint8_t  b = p[i >> 1];
-            uint8_t  n = ((i & 1u) == 0u) ? (uint8_t) (b >> 4) : (uint8_t) (b & 0x0Fu);
-
-            lv = (uint8_t) (n * 17u);       /* 0..15 → 0..255 */
-        }
-
-        if (lv == 0u) {
-            continue;
-        }
-        if (s_playGain != 255u) {
-            lv = (uint8_t) (((uint16_t) lv * (uint16_t) s_playGain) / 255u);
-            if (lv == 0u) {
-                continue;
+    for (i = 0u; i < frames; i++, frame += frameBytes) {
+        uint8_t x, y;
+        for (y = 0u; y < LED_APP_ROWS; y++) {
+            for (x = 0u; x < LED_APP_COLS; x++) {
+                if (img_level(frame, bpp, y * LED_APP_COLS + x) == 0u) {
+                    continue;
+                }
+                if (x < left) { left = x; }
+                if (x > right) { right = x; }
+                if (y < top) { top = y; }
+                if (y > bottom) { bottom = y; }
             }
         }
-
-        LedMatrix_SetCellLevel((uint8_t) ((i % LED_APP_COLS) + 1u),
-                               (uint8_t) ((i / LED_APP_COLS) + 1u), lv);
     }
 
+    if (right < left) {
+        return layout;
+    }
+    layout.left = left;
+    layout.top = top;
+    layout.cols = (uint8_t) (right - left + 1u);
+    layout.rows = (uint8_t) (bottom - top + 1u);
+    if (frames == 1u) {
+        return layout;
+    }
+
+    /* 只有每帧都关于共同边界的横轴和纵轴对称，才忽略重力方向。 */
+    for (i = 0u, frame = pixels; i < frames; i++, frame += frameBytes) {
+        uint8_t x, y;
+        for (y = top; y <= bottom; y++) {
+            for (x = left; x <= right; x++) {
+                uint8_t level = img_level(frame, bpp, y * LED_APP_COLS + x);
+                if ((level != img_level(frame, bpp, y * LED_APP_COLS + left + right - x)) ||
+                    (level != img_level(frame, bpp, (top + bottom - y) * LED_APP_COLS + x))) {
+                    return layout;
+                }
+            }
+        }
+    }
+    layout.symmetric = 1u;
+    return layout;
+}
+
+static void img_draw_pixels(const uint8_t *pixels, uint8_t bpp, uint8_t gain,
+                            const img_layout_t *layout)
+{
+    uint8_t y, x;
+    uint8_t rotation = layout->symmetric ? 0u : s_rotation;
+    uint8_t sideways = rotation & 1u;
+    uint8_t fittedRows = (sideways && layout->rows > LED_APP_COLS) ? LED_APP_COLS : layout->rows;
+    uint8_t cols = sideways ? fittedRows : layout->cols;
+    uint8_t rows = sideways ? layout->cols : layout->rows;
+    uint8_t offsetX = (uint8_t) ((LED_APP_COLS - cols + 1u) / 2u);
+    uint8_t offsetY = (uint8_t) ((LED_APP_ROWS - rows + 1u) / 2u);
+
+    LedMatrix_Clear();
+    for (y = 0u; y < rows; y++) {
+        for (x = 0u; x < cols; x++) {
+            uint8_t level;
+            uint8_t sx = x, sy = y;
+            uint16_t index;
+
+            /* 方向编号沿用文字场景。 */
+            switch (rotation) {
+                case 1u: sx = (uint8_t) (layout->cols - 1u - y); sy = x; break;
+                case 2u: sx = (uint8_t) (layout->cols - 1u - x); sy = (uint8_t) (layout->rows - 1u - y); break;
+                case 3u: sx = y; sy = (uint8_t) (fittedRows - 1u - x); break;
+                default: break;
+            }
+            index = (uint16_t) ((layout->top + sy) * LED_APP_COLS + layout->left + sx);
+            level = img_level(pixels, bpp, index);
+            if (fittedRows != layout->rows) {
+                /* 按覆盖面积将满高图像的 16 行缩为 15 行。 */
+                uint16_t sum = (uint16_t) (level * (LED_APP_COLS - sy));
+                sum += (uint16_t) (img_level(pixels, bpp, index + LED_APP_COLS) * (sy + 1u));
+                level = (uint8_t) ((sum + LED_APP_ROWS / 2u) / LED_APP_ROWS);
+            }
+            if (gain != 255u) {
+                level = (uint8_t) (((uint16_t) level * gain) / 255u);
+            }
+            if (level != 0u) {
+                LedMatrix_SetCellLevel(offsetX + x + 1u, offsetY + y + 1u, level);
+            }
+        }
+    }
     LedMatrix_Flush();
+}
+
+static void img_draw(uint16_t idx)
+{
+    const uint8_t *pixels = (const uint8_t *) (s_slotBase[s_playSlot] + IMG_DATA_OFF
+        + (uint32_t) idx * img_frame_bytes(s_playBpp));
+    img_draw_pixels(pixels, s_playBpp, s_playGain, &s_playLayout);
+}
+
+static uint8_t img_track_rotation(const app_in_t *in)
+{
+    if (dbg.fluid.imu_use == 0u) {
+        return 0u;
+    }
+
+    _iq ax = (in->ax_slow < 0) ? -in->ax_slow : in->ax_slow;
+    _iq ay = (in->ay_slow < 0) ? -in->ay_slow : in->ay_slow;
+    _iq strong = (ay >= ax) ? ay : ax;
+    _iq weak = (ay >= ax) ? ax : ay;
+    if ((strong < IMG_MIN_GRAVITY) || (strong < _IQmpy(weak, IMG_ORIENT_RATIO))) {
+        s_rotationSince = in->now_ms;
+        return 0u;
+    }
+
+    uint8_t candidate = (ay >= ax) ? ((in->ay_slow >= 0) ? 0u : 2u)
+                                  : ((in->ax_slow >= 0) ? 1u : 3u);
+    if (candidate != s_rotationCandidate) {
+        s_rotationCandidate = candidate;
+        s_rotationSince = in->now_ms;
+        return 0u;
+    }
+    if ((candidate != s_rotation) &&
+        ((uint32_t) (in->now_ms - s_rotationSince) >= IMG_ORIENT_HOLD_MS)) {
+        s_rotation = candidate;
+        return 1u;
+    }
+    return 0u;
 }
 
 /* 开始播某个槽 */
@@ -218,6 +338,7 @@ static uint8_t img_play(uint8_t slot)
     s_playSlot   = slot;
     s_playBpp    = bpp;
     s_playGain   = gain;
+    s_playLayout = img_inspect((const uint8_t *) (s_slotBase[slot] + IMG_DATA_OFF), bpp, frames);
     s_playFrames = frames;
     s_playFpsX10 = fps;
     s_playIdx    = 0u;
@@ -386,10 +507,14 @@ void FrameScene_SetPixels(const uint8_t *px)
 
     s_has   = 1u;
     s_dirty = 1u;
+    s_pxLayout = img_inspect(s_px, 0u, 1u);
 }
 
 void FrameScene_Enter(void)
 {
+    s_rotationCandidate = s_rotation;
+    s_rotationSince = tick_ms;
+
     if (s_playSlot != IMG_NO_SLOT) {
         img_draw(s_playIdx);                /* 正在播：DDRAM 刚被清，重画当前帧 */
     } else {
@@ -399,7 +524,7 @@ void FrameScene_Enter(void)
 
 void FrameScene_Tick(const app_in_t *in)
 {
-    uint8_t x, y;
+    uint8_t turned = img_track_rotation(in);
 
     /* ---- 槽播放优先：按帧率推进 ---- */
     if (s_playSlot != IMG_NO_SLOT) {
@@ -410,11 +535,13 @@ void FrameScene_Tick(const app_in_t *in)
             }
             s_playNextMs += (uint32_t) img_period_ms(s_playFpsX10);
             img_draw(s_playIdx);
+        } else if (turned && !s_playLayout.symmetric) {
+            img_draw(s_playIdx);
         }
         return;
     }
 
-    if (s_dirty == 0u) {
+    if ((s_dirty == 0u) && !turned) {
         return;                             /* 平时唯一的花费就这一次判断 */
     }
     s_dirty = 0u;
@@ -423,20 +550,7 @@ void FrameScene_Tick(const app_in_t *in)
         return;                             /* 还没收到过帧：保持黑屏 */
     }
 
-    LedMatrix_Clear();
-
-    for (y = 0u; y < LED_APP_ROWS; y++) {          /* 16 行 */
-        for (x = 0u; x < LED_APP_COLS; x++) {      /* 15 列 */
-            uint8_t lv = s_px[(uint16_t) y * LED_APP_COLS + x];
-
-            if (lv != 0u) {
-                /* SetCellLevel 的坐标是 1 基 */
-                LedMatrix_SetCellLevel((uint8_t) (x + 1u), (uint8_t) (y + 1u), lv);
-            }
-        }
-    }
-
-    LedMatrix_Flush();
+    img_draw_pixels(s_px, 0u, 255u, &s_pxLayout);
 }
 
 void FrameScene_Exit(void)
